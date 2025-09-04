@@ -684,7 +684,7 @@ void getChipInfo()
 
 void setupBoards(bool disable_u8g2 )
 {
-    Serial.begin(115200);
+    Serial.begin(250000);
 
     // while (!Serial);
 

@@ -1,16 +1,23 @@
 /*
    RadioLib Receive with Interrupts Example
 
-   This example listens for LoRa transmissions and tries to
+   This example listens for LoRa/FLRC/BLE transmissions and tries to
    receive them. Once a packet is received, an interrupt is
    triggered. To successfully receive data, the following
    settings have to be the same on both transmitter
    and receiver:
     - carrier frequency
     - bandwidth
-    - spreading factor
+    - spreading factor (LoRa) / bit rate (FLRC/BLE)
     - coding rate
-    - sync word
+    - sync word (LoRa/FLRC) / access address (BLE)
+
+   FLRC mode can be enabled by uncommenting USE_FLRC_MODE
+   for maximum data rate on SX1280.
+
+   BLE mode can be enabled by uncommenting USE_BLE_MODE
+   for radio throughput testing using BLE protocol on SX1280.
+   Note: BLE and FLRC modes are mutually exclusive.
 
    For full API reference, see the GitHub Pages
    https://jgromes.github.io/RadioLib/
@@ -18,6 +25,12 @@
 
 #include <RadioLib.h>
 #include "LoRaBoards.h"
+
+// Enable FLRC mode for maximum data rate (SX1280 only)
+// #define USE_FLRC_MODE
+
+// Enable BLE mode for radio throughput testing (SX1280 only)
+// #define USE_BLE_MODE
 
 #if     defined(USING_SX1276)
 #ifndef CONFIG_RADIO_FREQ
@@ -76,7 +89,7 @@ SX1280 radio = new Module(RADIO_CS_PIN, RADIO_DIO1_PIN, RADIO_RST_PIN, RADIO_BUS
 #define CONFIG_RADIO_OUTPUT_POWER   3           // PA Version power range : -18 ~ 3dBm
 #endif
 #ifndef CONFIG_RADIO_BW
-#define CONFIG_RADIO_BW             203.125
+#define CONFIG_RADIO_BW             1625.0
 #endif
 SX1280 radio = new Module(RADIO_CS_PIN, RADIO_DIO1_PIN, RADIO_RST_PIN, RADIO_BUSY_PIN);
 
@@ -125,6 +138,12 @@ static String rssi = "0dBm";
 static String snr = "0dB";
 static String payload = "0";
 
+// Throughput measurement variables
+static uint32_t packetCount = 0;
+static uint32_t totalBytesReceived = 0;
+static uint32_t lastPacketTime = 0;
+static float throughputKBps = 0.0;  // IIR filtered data rate in kB/s
+
 // this function is called when a complete packet
 // is received by the module
 // IMPORTANT: this function MUST be 'void' type
@@ -148,12 +167,44 @@ void setup()
 #endif
 
     // initialize radio with default settings
+#ifdef USE_BLE_MODE
+    #if defined(USING_SX1280) || defined(USING_SX1280PA)
+        // Initialize in BLE mode for radio throughput testing
+        int state = radio.beginBLE();
+    #else
+        Serial.println(F("BLE mode only supported on SX1280!"));
+        int state = radio.begin();
+    #endif
+#elif defined(USE_FLRC_MODE)
+    #if defined(USING_SX1280) || defined(USING_SX1280PA)
+        // Initialize in FLRC mode for maximum data rate
+        int state = radio.beginFLRC();
+    #else
+        Serial.println(F("FLRC mode only supported on SX1280!"));
+        int state = radio.begin();
+    #endif
+#else
     int state = radio.begin();
+#endif
 
     printResult(state == RADIOLIB_ERR_NONE);
 
     Serial.printf("[%s]:", RADIO_TYPE_STR);
-    Serial.print(F("Radio Initializing ... "));
+#ifdef USE_BLE_MODE
+    #if defined(USING_SX1280) || defined(USING_SX1280PA)
+        Serial.print(F("Radio Initializing in BLE mode ... "));
+    #else
+        Serial.print(F("Radio Initializing in LoRa mode ... "));
+    #endif
+#elif defined(USE_FLRC_MODE)
+    #if defined(USING_SX1280) || defined(USING_SX1280PA)
+        Serial.print(F("Radio Initializing in FLRC mode ... "));
+    #else
+        Serial.print(F("Radio Initializing in LoRa mode ... "));
+    #endif
+#else
+    Serial.print(F("Radio Initializing in LoRa mode ... "));
+#endif
     if (state == RADIOLIB_ERR_NONE) {
         Serial.println(F("success!"));
     } else {
@@ -179,6 +230,63 @@ void setup()
         while (true);
     }
 
+    #ifdef USE_BLE_MODE
+    #if defined(USING_SX1280) || defined(USING_SX1280PA)
+        /*
+        * BLE mode configuration for radio throughput testing
+        * Bit rate: 2000 kbps (maximum for BLE)
+        * Bandwidth: 2.4 MHz 
+        * Frequency deviation: 1000 kHz (for maximum data rate)
+        * */
+        if (radio.setBitRate(2000) == RADIOLIB_ERR_INVALID_BIT_RATE) {
+            Serial.println(F("Selected BLE bit rate is invalid!"));
+            while (true);
+        }
+        
+        if (radio.setFrequencyDeviation(1000.0) == RADIOLIB_ERR_INVALID_FREQUENCY_DEVIATION) {
+            Serial.println(F("Selected BLE frequency deviation is invalid!"));
+            while (true);
+        }
+        
+        // Set BLE access address for throughput testing (must match transmitter)
+        if (radio.setAccessAddress(0x8E89BED6) != RADIOLIB_ERR_NONE) {
+            Serial.println(F("Unable to set BLE access address!"));
+            while (true);
+        }
+    #endif
+#elif defined(USE_FLRC_MODE)
+    #if defined(USING_SX1280) || defined(USING_SX1280PA)
+        /*
+        * FLRC mode configuration for maximum data rate
+        * Bandwidth: 1625.0 kHz (maximum)
+        * Coding Rate: 3/4 (best throughput)
+        * BT: 1.0 (maximum data rate)
+        * */
+        if (radio.setBandwidth(RADIOLIB_SX128X_FLRC_BR_1_300_BW_1_2) == RADIOLIB_ERR_INVALID_BANDWIDTH) {
+            Serial.println(F("Selected FLRC bandwidth is invalid!"));
+            while (true);
+        }
+        
+        if (radio.setCodingRate(RADIOLIB_SX128X_FLRC_CR_1_0) == RADIOLIB_ERR_INVALID_CODING_RATE) {
+            Serial.println(F("Selected FLRC coding rate is invalid!"));
+            while (true);
+        }
+        
+        if (radio.setBitRate(1300.0) == RADIOLIB_ERR_INVALID_BIT_RATE) {
+            Serial.println(F("Selected FLRC bit rate is invalid!"));
+            while (true);
+        }
+        if (radio.setDataShaping(RADIOLIB_SX128X_FLRC_BT_1_0) == RADIOLIB_ERR_INVALID_DATA_SHAPING) {
+            Serial.println(F("Selected FLRC data shaping is invalid!"));
+            while (true);
+        }
+        
+        // if (radio.setFrequencyDeviation(800.0) == RADIOLIB_ERR_INVALID_FREQUENCY_DEVIATION) {
+        //     Serial.println(F("Selected FLRC frequency deviation is invalid!"));
+        //     while (true);
+        // }
+    #endif
+#else
     /*
     *   Sets LoRa link bandwidth.
     *   SX1278/SX1276 : Allowed values are 10.4, 15.6, 20.8, 31.25, 41.7, 62.5, 125, 250 and 500 kHz. Only available in %LoRa mode.
@@ -199,7 +307,7 @@ void setup()
     * SX1280        :  Allowed values range from 5 to 12.
     * LR1121        :  Allowed values range from 5 to 12.
     * * * */
-    if (radio.setSpreadingFactor(12) == RADIOLIB_ERR_INVALID_SPREADING_FACTOR) {
+    if (radio.setSpreadingFactor(5) == RADIOLIB_ERR_INVALID_SPREADING_FACTOR) {
         Serial.println(F("Selected spreading factor is invalid for this module!"));
         while (true);
     }
@@ -214,7 +322,26 @@ void setup()
         Serial.println(F("Selected coding rate is invalid for this module!"));
         while (true);
     }
+#endif
 
+#ifdef USE_BLE_MODE
+    #if defined(USING_SX1280) || defined(USING_SX1280PA)
+        // BLE mode uses access address instead of sync word
+        // Access address is already set in the BLE configuration section above
+        Serial.println(F("BLE access address configured for throughput testing"));
+    #endif
+#elif defined(USE_FLRC_MODE)
+    #if defined(USING_SX1280) || defined(USING_SX1280PA)
+        /*
+        * Sets FLRC sync word - 4 byte sync word for FLRC mode
+        * */
+        uint8_t syncWord[] = {0xAB, 0xCD, 0xEF, 0x12};
+        if (radio.setSyncWord(syncWord, 4) != RADIOLIB_ERR_NONE) {
+            Serial.println(F("Unable to set FLRC sync word!"));
+            while (true);
+        }
+    #endif
+#else
     /*
     * Sets LoRa sync word.
     * SX1278/SX1276/SX1268/SX1262/SX1280 : Sets LoRa sync word. Only available in LoRa mode.
@@ -223,6 +350,7 @@ void setup()
         Serial.println(F("Unable to set sync word!"));
         while (true);
     }
+#endif
 
     /*
     * Sets transmission output power.
@@ -374,29 +502,75 @@ void loop()
           int state = radio.readData(byteArr, 8);
         */
 
-        flashLed();
+        // flashLed();
 
         if (state == RADIOLIB_ERR_NONE) {
 
             rssi = String(radio.getRSSI()) + "dBm";
             snr = String(radio.getSNR()) + "dB";
 
-            drawMain();
+            // Update throughput calculations
+            packetCount++;
+            totalBytesReceived += payload.length();
+            
+            uint32_t currentTime = millis();
+            uint32_t timeSinceLastPacket = 0;
+            float instantaneousRate = 0.0;
+            
+            // Calculate instantaneous data rate using IIR filter
+            if (lastPacketTime != 0) {
+                timeSinceLastPacket = currentTime - lastPacketTime;
+                if (timeSinceLastPacket > 0) {
+                    // Calculate instantaneous rate in kB/s (bytes per ms = kB/s)
+                    instantaneousRate = (float)payload.length() / (float)timeSinceLastPacket;
+                    
+                    // Apply IIR filter: Datarate = 0.9 * Datarate + 0.1 * instantaneous_rate
+                    throughputKBps = 0.9 * throughputKBps + 0.1 * instantaneousRate;
+                }
+            }
+            
+            lastPacketTime = currentTime;
 
-            // packet was successfully received
-            Serial.println(F("Radio Received packet!"));
+            // drawMain();
 
-            // print data of the packet
-            Serial.print(F("Radio Data:\t\t"));
-            Serial.println(payload);
+            // Only report every 500 packets to avoid logging affecting throughput
+            if (packetCount % 500 == 0) {
+                drawMain();
+                // packet was successfully received
+                Serial.println(F("Radio Received packet!"));
 
-            // print RSSI (Received Signal Strength Indicator)
-            Serial.print(F("Radio RSSI:\t\t"));
-            Serial.println(rssi);
+                // print data of the packet
+                Serial.print(F("Radio Data:\t\t"));
+                Serial.println(payload);
 
-            // print SNR (Signal-to-Noise Ratio)
-            Serial.print(F("Radio SNR:\t\t"));
-            Serial.println(snr);
+                // print RSSI (Received Signal Strength Indicator)
+                Serial.print(F("Radio RSSI:\t\t"));
+                Serial.println(rssi);
+
+                // print SNR (Signal-to-Noise Ratio)
+                Serial.print(F("Radio SNR:\t\t"));
+                Serial.println(snr);
+                
+                // print throughput information
+                Serial.print(("Packets received:\t"));
+                Serial.println(packetCount);
+                Serial.print(("Total bytes:\t\t"));
+                Serial.println(totalBytesReceived);
+                if (packetCount > 1 && timeSinceLastPacket > 0) {
+                    Serial.print(F("Time since last:\t"));
+                    Serial.print(timeSinceLastPacket);
+                    Serial.println((" ms"));
+                    Serial.print(F("Instantaneous rate:\t"));
+                    Serial.print(instantaneousRate, 3);
+                    Serial.println((" kB/s"));
+                }
+                Serial.print(F("Filtered throughput:\t"));
+                Serial.print(throughputKBps, 3);
+                Serial.println((" kB/s"));
+                Serial.print(F("--- Packet #"));
+                Serial.print(packetCount);
+                Serial.println(F(" Report ---"));
+            }
 
         } else if (state == RADIOLIB_ERR_CRC_MISMATCH) {
             // packet was received, but is malformed
@@ -419,20 +593,35 @@ void drawMain()
         u8g2->clearBuffer();
         u8g2->drawRFrame(0, 0, 128, 64, 5);
         u8g2->setFont(u8g2_font_pxplusibmvga8_mr);
-        u8g2->setCursor(15, 20);
+        u8g2->setCursor(2, 12);
         u8g2->print("RX:");
-        u8g2->setCursor(15, 35);
-        u8g2->print("SNR:");
-        u8g2->setCursor(15, 50);
+        u8g2->setCursor(2, 24);
+        u8g2->print("PKT:");
+        u8g2->setCursor(2, 36);
+        u8g2->print("kB/s:");
+        u8g2->setCursor(2, 48);
         u8g2->print("RSSI:");
+        u8g2->setCursor(2, 60);
+        u8g2->print("SNR:");
 
         u8g2->setFont(u8g2_font_crox1h_tr);
-        u8g2->setCursor( U8G2_HOR_ALIGN_RIGHT(payload.c_str()) - 21, 20 );
+        u8g2->setCursor( U8G2_HOR_ALIGN_RIGHT(payload.c_str()) - 2, 12 );
         u8g2->print(payload);
-        u8g2->setCursor( U8G2_HOR_ALIGN_RIGHT(snr.c_str()) - 21, 35 );
-        u8g2->print(snr);
-        u8g2->setCursor( U8G2_HOR_ALIGN_RIGHT(rssi.c_str()) - 21, 50 );
+        
+        String pktStr = String(packetCount);
+        u8g2->setCursor( U8G2_HOR_ALIGN_RIGHT(pktStr.c_str()) - 2, 24 );
+        u8g2->print(pktStr);
+        
+        String throughputStr = String(throughputKBps, 2);
+        u8g2->setCursor( U8G2_HOR_ALIGN_RIGHT(throughputStr.c_str()) - 2, 36 );
+        u8g2->print(throughputStr);
+        
+        u8g2->setCursor( U8G2_HOR_ALIGN_RIGHT(rssi.c_str()) - 2, 48 );
         u8g2->print(rssi);
+        
+        u8g2->setCursor( U8G2_HOR_ALIGN_RIGHT(snr.c_str()) - 2, 60 );
+        u8g2->print(snr);
+        
         u8g2->sendBuffer();
     }
 }

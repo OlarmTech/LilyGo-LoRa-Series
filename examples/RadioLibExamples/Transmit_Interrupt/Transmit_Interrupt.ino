@@ -1,11 +1,18 @@
 /*
    RadioLib Transmit with Interrupts Example
 
-   This example transmits packets using SX1276/SX1278/SX1262/SX1268/SX1280/LR1121 LoRa radio module.
+   This example transmits packets using SX1276/SX1278/SX1262/SX1268/SX1280/LR1121 LoRa/FLRC/BLE radio module.
    Each packet contains up to 256 bytes of data, in the form of:
     - Arduino String
     - null-terminated char array (C-string)
     - arbitrary binary data (byte array)
+
+   FLRC mode can be enabled by uncommenting USE_FLRC_MODE
+   for maximum data rate on SX1280.
+
+   BLE mode can be enabled by uncommenting USE_BLE_MODE
+   for radio throughput testing using BLE protocol on SX1280.
+   Note: BLE and FLRC modes are mutually exclusive.
 
    For full API reference, see the GitHub Pages
    https://jgromes.github.io/RadioLib/
@@ -13,6 +20,12 @@
 
 #include "LoRaBoards.h"
 #include <RadioLib.h>
+
+// Enable FLRC mode for maximum data rate (SX1280 only)
+// #define USE_FLRC_MODE
+
+// Enable BLE mode for radio throughput testing (SX1280 only)
+// #define USE_BLE_MODE
 
 #if     defined(USING_SX1276)
 #ifndef CONFIG_RADIO_FREQ
@@ -71,7 +84,7 @@ SX1280 radio = new Module(RADIO_CS_PIN, RADIO_DIO1_PIN, RADIO_RST_PIN, RADIO_BUS
 #define CONFIG_RADIO_OUTPUT_POWER   3           // PA Version power range : -18 ~ 3dBm
 #endif
 #ifndef CONFIG_RADIO_BW
-#define CONFIG_RADIO_BW             203.125
+#define CONFIG_RADIO_BW             1625.0
 #endif
 SX1280 radio = new Module(RADIO_CS_PIN, RADIO_DIO1_PIN, RADIO_RST_PIN, RADIO_BUSY_PIN);
 
@@ -115,6 +128,7 @@ LR1121 radio = new Module(RADIO_CS_PIN, RADIO_DIO9_PIN, RADIO_RST_PIN, RADIO_BUS
 #endif
 
 void drawMain();
+void createFixedSizePacket(uint32_t sequenceNumber);
 
 // save transmission state between loops
 static int transmissionState = RADIOLIB_ERR_NONE;
@@ -122,6 +136,10 @@ static int transmissionState = RADIOLIB_ERR_NONE;
 static volatile bool transmittedFlag = false;
 static uint32_t counter = 0;
 static String payload;
+
+// For consistent throughput testing - send fixed size packets
+#define PACKET_SIZE 254  // bytes
+static char packetBuffer[PACKET_SIZE + 1];  // +1 for null terminator
 
 // this function is called when a complete packet
 // is transmitted by the module
@@ -146,12 +164,44 @@ void setup()
 #endif
 
     // initialize radio with default settings
+#ifdef USE_BLE_MODE
+    #if defined(USING_SX1280) || defined(USING_SX1280PA)
+        // Initialize in BLE mode for radio throughput testing
+        int state = radio.beginBLE();
+    #else
+        Serial.println(F("BLE mode only supported on SX1280!"));
+        int state = radio.begin();
+    #endif
+#elif defined(USE_FLRC_MODE)
+    #if defined(USING_SX1280) || defined(USING_SX1280PA)
+        // Initialize in FLRC mode for maximum data rate
+        int state = radio.beginFLRC();
+    #else
+        Serial.println(F("FLRC mode only supported on SX1280!"));
+        int state = radio.begin();
+    #endif
+#else
     int state = radio.begin();
+#endif
 
     printResult(state == RADIOLIB_ERR_NONE);
 
     Serial.printf("[%s]:", RADIO_TYPE_STR);
-    Serial.print(F("Radio Initializing ... "));
+#ifdef USE_BLE_MODE
+    #if defined(USING_SX1280) || defined(USING_SX1280PA)
+        Serial.print(F("Radio Initializing in BLE mode ... "));
+    #else
+        Serial.print(F("Radio Initializing in LoRa mode ... "));
+    #endif
+#elif defined(USE_FLRC_MODE)
+    #if defined(USING_SX1280) || defined(USING_SX1280PA)
+        Serial.print(F("Radio Initializing in FLRC mode ... "));
+    #else
+        Serial.print(F("Radio Initializing in LoRa mode ... "));
+    #endif
+#else
+    Serial.print(F("Radio Initializing in LoRa mode ... "));
+#endif
     if (state == RADIOLIB_ERR_NONE) {
         Serial.println(F("success!"));
     } else {
@@ -177,6 +227,59 @@ void setup()
         while (true);
     }
 
+#ifdef USE_BLE_MODE
+    #if defined(USING_SX1280) || defined(USING_SX1280PA)
+        /*
+        * BLE mode configuration for radio throughput testing
+        * Bit rate: 2000 kbps (maximum for BLE)
+        * Bandwidth: 2.4 MHz 
+        * Frequency deviation: 1000 kHz (for maximum data rate)
+        * */
+        if (radio.setBitRate(2000) == RADIOLIB_ERR_INVALID_BIT_RATE) {
+            Serial.println(F("Selected BLE bit rate is invalid!"));
+            while (true);
+        }
+        
+        if (radio.setFrequencyDeviation(1000.0) == RADIOLIB_ERR_INVALID_FREQUENCY_DEVIATION) {
+            Serial.println(F("Selected BLE frequency deviation is invalid!"));
+            while (true);
+        }
+        
+        // Set BLE access address for throughput testing
+        if (radio.setAccessAddress(0x8E89BED6) != RADIOLIB_ERR_NONE) {
+            Serial.println(F("Unable to set BLE access address!"));
+            while (true);
+        }
+    #endif
+#elif defined(USE_FLRC_MODE)
+    #if defined(USING_SX1280) || defined(USING_SX1280PA)
+        /*
+        * FLRC mode configuration for maximum data rate
+        * Bandwidth: 1625.0 kHz (maximum)
+        * Coding Rate: 3/4 (best throughput)
+        * BT: 1.0 (maximum data rate)
+        * */
+        if (radio.setBandwidth(RADIOLIB_SX128X_FLRC_BR_1_300_BW_1_2) == RADIOLIB_ERR_INVALID_BANDWIDTH) {
+            Serial.println(F("Selected FLRC bandwidth is invalid!"));
+            while (true);
+        }
+        
+        if (radio.setCodingRate(RADIOLIB_SX128X_FLRC_CR_1_0) == RADIOLIB_ERR_INVALID_CODING_RATE) {
+            Serial.println(F("Selected FLRC coding rate is invalid!"));
+            while (true);
+        }
+        
+        if (radio.setBitRate(1300.0) == RADIOLIB_ERR_INVALID_BIT_RATE) {
+            Serial.println(F("Selected FLRC bit rate is invalid!"));
+            while (true);
+        }
+        
+        // if (radio.setFrequencyDeviation(800.0) == RADIOLIB_ERR_INVALID_FREQUENCY_DEVIATION) {
+        //     Serial.println(F("Selected FLRC frequency deviation is invalid!"));
+        //     while (true);
+        // }
+    #endif
+#else
     /*
     *   Sets LoRa link bandwidth.
     *   SX1278/SX1276 : Allowed values are 10.4, 15.6, 20.8, 31.25, 41.7, 62.5, 125, 250 and 500 kHz. Only available in %LoRa mode.
@@ -197,7 +300,7 @@ void setup()
     * SX1280        :  Allowed values range from 5 to 12.
     * LR1121        :  Allowed values range from 5 to 12.
     * * * */
-    if (radio.setSpreadingFactor(12) == RADIOLIB_ERR_INVALID_SPREADING_FACTOR) {
+    if (radio.setSpreadingFactor(5) == RADIOLIB_ERR_INVALID_SPREADING_FACTOR) {
         Serial.println(F("Selected spreading factor is invalid for this module!"));
         while (true);
     }
@@ -212,7 +315,26 @@ void setup()
         Serial.println(F("Selected coding rate is invalid for this module!"));
         while (true);
     }
+#endif
 
+#ifdef USE_BLE_MODE
+    #if defined(USING_SX1280) || defined(USING_SX1280PA)
+        // BLE mode uses access address instead of sync word
+        // Access address is already set in the BLE configuration section above
+        Serial.println(F("BLE access address configured for throughput testing"));
+    #endif
+#elif defined(USE_FLRC_MODE)
+    #if defined(USING_SX1280) || defined(USING_SX1280PA)
+        /*
+        * Sets FLRC sync word - 4 byte sync word for FLRC mode
+        * */
+        uint8_t syncWord[] = {0xAB, 0xCD, 0xEF, 0x12};
+        if (radio.setSyncWord(syncWord, 4) != RADIOLIB_ERR_NONE) {
+            Serial.println(F("Unable to set FLRC sync word!"));
+            while (true);
+        }
+    #endif
+#else
     /*
     * Sets LoRa sync word.
     * SX1278/SX1276/SX1268/SX1262/SX1280 : Sets LoRa sync word. Only available in LoRa mode.
@@ -221,6 +343,7 @@ void setup()
         Serial.println(F("Unable to set sync word!"));
         while (true);
     }
+#endif
 
     /*
     * Sets transmission output power.
@@ -336,9 +459,9 @@ void setup()
     // start transmitting the first packet
     Serial.print(F("Radio Sending first packet ... "));
 
-    // you can transmit C-string or Arduino string up to
-    // 256 characters long
-    transmissionState = radio.startTransmit(String(counter).c_str());
+    // create fixed-size packet for consistent throughput testing
+    createFixedSizePacket(counter);
+    transmissionState = radio.startTransmit(packetBuffer);
 
     // you can also transmit byte array up to 256 bytes long
     /*
@@ -356,17 +479,17 @@ void loop()
     // check if the previous transmission finished
     if (transmittedFlag) {
 
-        payload = "#" + String(counter++);
-
+        counter++;
+        
         // reset flag
         transmittedFlag = false;
 
-        flashLed();
+        // flashLed();
 
 
         if (transmissionState == RADIOLIB_ERR_NONE) {
             // packet was successfully sent
-            Serial.println(F("transmission finished!"));
+            // Serial.println(F("transmission finished!"));
             // NOTE: when using interrupt-driven transmit method,
             //       it is not possible to automatically measure
             //       transmission data rate using getDataRate()
@@ -376,16 +499,15 @@ void loop()
         }
 
 
-        drawMain();
+        // drawMain();
         // wait a second before transmitting again
-        delay(1000);
 
         // send another one
-        Serial.print(F("Radio Sending another packet ... "));
-
-        // you can transmit C-string or Arduino string up to
-        // 256 characters long
-        transmissionState = radio.startTransmit(payload);
+        // Serial.print(F("Radio Sending another packet ... "));
+        
+        // create fixed-size packet for consistent throughput testing
+        createFixedSizePacket(counter);
+        transmissionState = radio.startTransmit(packetBuffer);
         // you can also transmit byte array up to 256 bytes long
         /*
           byte byteArr[] = {0x01, 0x23, 0x45, 0x67,
@@ -404,17 +526,47 @@ void drawMain()
         u8g2->drawRFrame(0, 0, 128, 64, 5);
 
         u8g2->setFont(u8g2_font_pxplusibmvga8_mr);
-        u8g2->setCursor(22, 25);
-        u8g2->print("TX:");
-        u8g2->setCursor(22, 40);
+        u8g2->setCursor(10, 20);
+        u8g2->print("TX PKT:");
+        u8g2->setCursor(10, 35);
+        u8g2->print("SIZE:");
+        u8g2->setCursor(10, 50);
         u8g2->print("STATE:");
 
         u8g2->setFont(u8g2_font_crox1h_tr);
-        u8g2->setCursor( U8G2_HOR_ALIGN_RIGHT(payload.c_str()) - 21, 25 );
-        u8g2->print(payload);
-        String state = transmissionState == RADIOLIB_ERR_NONE ? "NONE" : String(transmissionState);
-        u8g2->setCursor( U8G2_HOR_ALIGN_RIGHT(state.c_str()) -  21, 40 );
+        String pktNum = String(counter);
+        u8g2->setCursor( U8G2_HOR_ALIGN_RIGHT(pktNum.c_str()) - 10, 20 );
+        u8g2->print(pktNum);
+        
+        String sizeStr = String(PACKET_SIZE) + "B";
+        u8g2->setCursor( U8G2_HOR_ALIGN_RIGHT(sizeStr.c_str()) - 10, 35 );
+        u8g2->print(sizeStr);
+        
+        String state = transmissionState == RADIOLIB_ERR_NONE ? "OK" : String(transmissionState);
+        u8g2->setCursor( U8G2_HOR_ALIGN_RIGHT(state.c_str()) - 10, 50 );
         u8g2->print(state);
         u8g2->sendBuffer();
     }
+}
+
+void createFixedSizePacket(uint32_t sequenceNumber)
+{
+    // Clear the buffer
+    memset(packetBuffer, 0, PACKET_SIZE + 1);
+    
+    // Create header with sequence number and timestamp
+    // This packet format works for LoRa, FLRC, and BLE modes
+    snprintf(packetBuffer, PACKET_SIZE + 1, "SEQ:%08lu,TIME:%08lu,", sequenceNumber, millis());
+    
+    // Fill the rest with padding data to reach PACKET_SIZE
+    int headerLen = strlen(packetBuffer);
+    for (int i = headerLen; i < PACKET_SIZE; i++) {
+        packetBuffer[i] = 'A' + (i % 26);  // Fill with repeating A-Z pattern
+    }
+    
+    // Ensure null termination
+    packetBuffer[PACKET_SIZE] = '\0';
+    
+    // Update the payload string for display purposes
+    payload = String(sequenceNumber);
 }
