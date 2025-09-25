@@ -20,12 +20,18 @@
 
 #include "LoRaBoards.h"
 #include <RadioLib.h>
+#include <vector>
 
 // Enable FLRC mode for maximum data rate (SX1280 only)
-// #define USE_FLRC_MODE
+#define USE_FLRC_MODE
 
 // Enable BLE mode for radio throughput testing (SX1280 only)
 // #define USE_BLE_MODE
+
+// Serial bridge configuration
+#define IDENTIFIER_SIZE 5
+#define MAX_PAYLOAD_SIZE 250  // 255 - 5 identifier bytes
+const uint8_t PACKET_IDENTIFIER[] = {'T', 'F', 'L', 'R', 'C'};
 
 #if     defined(USING_SX1276)
 #ifndef CONFIG_RADIO_FREQ
@@ -128,18 +134,19 @@ LR1121 radio = new Module(RADIO_CS_PIN, RADIO_DIO9_PIN, RADIO_RST_PIN, RADIO_BUS
 #endif
 
 void drawMain();
-void createFixedSizePacket(uint32_t sequenceNumber);
+void processSerialData();
+void sendNextPacket();
 
 // save transmission state between loops
 static int transmissionState = RADIOLIB_ERR_NONE;
 // flag to indicate that a packet was sent
 static volatile bool transmittedFlag = false;
 static uint32_t counter = 0;
-static String payload;
 
-// For consistent throughput testing - send fixed size packets
-#define PACKET_SIZE 254  // bytes
-static char packetBuffer[PACKET_SIZE + 1];  // +1 for null terminator
+// Serial data buffer (FIFO)
+static std::vector<uint8_t> serialBuffer;
+static uint8_t packetBuffer[MAX_PAYLOAD_SIZE + IDENTIFIER_SIZE];  // +1 for null terminator
+static bool transmissionInProgress = false;
 
 // this function is called when a complete packet
 // is transmitted by the module
@@ -157,6 +164,8 @@ void setup()
 
     // When the power is turned on, a delay is required.
     delay(1500);
+    //set the size of the Serial speed to 250000
+    Serial.begin(250000);
 
 #ifdef  RADIO_TCXO_ENABLE
     pinMode(RADIO_TCXO_ENABLE, OUTPUT);
@@ -456,19 +465,11 @@ void setup()
 #endif /*RADIO_CTRL*/
 
 
-    // start transmitting the first packet
-    Serial.print(F("Radio Sending first packet ... "));
-
-    // create fixed-size packet for consistent throughput testing
-    createFixedSizePacket(counter);
-    transmissionState = radio.startTransmit(packetBuffer);
-
-    // you can also transmit byte array up to 256 bytes long
-    /*
-      byte byteArr[] = {0x01, 0x23, 0x45, 0x67,
-                        0x89, 0xAB, 0xCD, 0xEF};
-      state = radio.startTransmit(byteArr, 8);
-    */
+    // Initialize serial buffer
+    serialBuffer.reserve(1024);  // Reserve space for efficiency
+    //set the packet identifier
+    memcpy(packetBuffer, PACKET_IDENTIFIER, IDENTIFIER_SIZE);
+    Serial.println(F("Serial bridge transmitter ready. Send data via serial..."));
     delay(1000);
 
     drawMain();
@@ -476,45 +477,24 @@ void setup()
 
 void loop()
 {
+    // Process incoming serial data
+    processSerialData();
+    
     // check if the previous transmission finished
     if (transmittedFlag) {
-
-        counter++;
-        
         // reset flag
         transmittedFlag = false;
-
-        // flashLed();
-
-
-        if (transmissionState == RADIOLIB_ERR_NONE) {
-            // packet was successfully sent
-            // Serial.println(F("transmission finished!"));
-            // NOTE: when using interrupt-driven transmit method,
-            //       it is not possible to automatically measure
-            //       transmission data rate using getDataRate()
-        } else {
-            Serial.print(F("failed, code "));
+        transmissionInProgress = false;
+        
+        if (transmissionState != RADIOLIB_ERR_NONE) {
+            Serial.print(F("Transmission failed, code "));
             Serial.println(transmissionState);
         }
-
-
-        // drawMain();
-        // wait a second before transmitting again
-
-        // send another one
-        // Serial.print(F("Radio Sending another packet ... "));
-        
-        // create fixed-size packet for consistent throughput testing
-        createFixedSizePacket(counter);
-        transmissionState = radio.startTransmit(packetBuffer);
-        // you can also transmit byte array up to 256 bytes long
-        /*
-          byte byteArr[] = {0x01, 0x23, 0x45, 0x67,
-                            0x89, 0xAB, 0xCD, 0xEF};
-          int state = radio.startTransmit(byteArr, 8);
-        */
-
+    }
+    
+    // Send next packet if we have data and no transmission in progress
+    if (!transmissionInProgress && !serialBuffer.empty()) {
+        sendNextPacket();
     }
 }
 
@@ -538,9 +518,9 @@ void drawMain()
         u8g2->setCursor( U8G2_HOR_ALIGN_RIGHT(pktNum.c_str()) - 10, 20 );
         u8g2->print(pktNum);
         
-        String sizeStr = String(PACKET_SIZE) + "B";
-        u8g2->setCursor( U8G2_HOR_ALIGN_RIGHT(sizeStr.c_str()) - 10, 35 );
-        u8g2->print(sizeStr);
+        // String sizeStr = String(PACKET_SIZE) + "B";
+        // u8g2->setCursor( U8G2_HOR_ALIGN_RIGHT(sizeStr.c_str()) - 10, 35 );
+        // u8g2->print(sizeStr);
         
         String state = transmissionState == RADIOLIB_ERR_NONE ? "OK" : String(transmissionState);
         u8g2->setCursor( U8G2_HOR_ALIGN_RIGHT(state.c_str()) - 10, 50 );
@@ -549,24 +529,51 @@ void drawMain()
     }
 }
 
-void createFixedSizePacket(uint32_t sequenceNumber)
+void processSerialData()
 {
-    // Clear the buffer
-    memset(packetBuffer, 0, PACKET_SIZE + 1);
-    
-    // Create header with sequence number and timestamp
-    // This packet format works for LoRa, FLRC, and BLE modes
-    snprintf(packetBuffer, PACKET_SIZE + 1, "SEQ:%08lu,TIME:%08lu,", sequenceNumber, millis());
-    
-    // Fill the rest with padding data to reach PACKET_SIZE
-    int headerLen = strlen(packetBuffer);
-    for (int i = headerLen; i < PACKET_SIZE; i++) {
-        packetBuffer[i] = 'A' + (i % 26);  // Fill with repeating A-Z pattern
+    // Read available serial data into buffer
+    while (Serial.available() > 0) {
+        uint8_t incomingByte = Serial.read();
+        serialBuffer.push_back(incomingByte);
+        // // Limit buffer size to prevent memory issues
+        // if (serialBuffer.size() > 1024) {
+        //     // Remove oldest data if buffer gets too large
+        //     serialBuffer.erase(serialBuffer.begin(), serialBuffer.begin() + (serialBuffer.size() - 1024));
+        // }
+    }
+}
+
+void sendNextPacket()
+{
+    if (serialBuffer.empty() || transmissionInProgress) {
+        return;
     }
     
-    // Ensure null termination
-    packetBuffer[PACKET_SIZE] = '\0';
+    // // Clear the packet buffer
+    // memset(packetBuffer, 0, MAX_PAYLOAD_SIZE + IDENTIFIER_SIZE);
     
-    // Update the payload string for display purposes
-    payload = String(sequenceNumber);
+    // // Add identifier bytes
+    // memcpy(packetBuffer, PACKET_IDENTIFIER, IDENTIFIER_SIZE);
+    
+    // Determine how much data to send (up to MAX_PAYLOAD_SIZE)
+    size_t dataToSend = std::min((size_t)MAX_PAYLOAD_SIZE, serialBuffer.size());
+    
+    // pop data from from=nt of buffer to packet buffer
+    for (size_t i = 0; i < dataToSend; i++) {
+        packetBuffer[IDENTIFIER_SIZE + i] = serialBuffer[i];
+    }
+    
+    // Remove sent data from buffer (FIFO)
+    serialBuffer.erase(serialBuffer.begin(), serialBuffer.begin() + dataToSend);
+    
+    // Start transmission
+    transmissionState = radio.startTransmit(packetBuffer, IDENTIFIER_SIZE + dataToSend);
+    
+    if (transmissionState == RADIOLIB_ERR_NONE) {
+        transmissionInProgress = true;
+        counter++;
+    } else {
+        Serial.print(F("Failed to start transmission, code "));
+        Serial.println(transmissionState);
+    }
 }

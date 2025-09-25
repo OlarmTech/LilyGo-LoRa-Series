@@ -27,10 +27,14 @@
 #include "LoRaBoards.h"
 
 // Enable FLRC mode for maximum data rate (SX1280 only)
-// #define USE_FLRC_MODE
+#define USE_FLRC_MODE
 
 // Enable BLE mode for radio throughput testing (SX1280 only)
 // #define USE_BLE_MODE
+
+// Serial bridge configuration
+#define IDENTIFIER_SIZE 5
+const uint8_t PACKET_IDENTIFIER[] = {'T', 'F', 'L', 'R', 'C'};
 
 #if     defined(USING_SX1276)
 #ifndef CONFIG_RADIO_FREQ
@@ -134,15 +138,7 @@ LR1121 radio = new Module(RADIO_CS_PIN, RADIO_DIO9_PIN, RADIO_RST_PIN, RADIO_BUS
 
 // flag to indicate that a packet was received
 static volatile bool receivedFlag = false;
-static String rssi = "0dBm";
-static String snr = "0dB";
-static String payload = "0";
-
-// Throughput measurement variables
 static uint32_t packetCount = 0;
-static uint32_t totalBytesReceived = 0;
-static uint32_t lastPacketTime = 0;
-static float throughputKBps = 0.0;  // IIR filtered data rate in kB/s
 
 // this function is called when a complete packet
 // is received by the module
@@ -276,10 +272,10 @@ void setup()
             Serial.println(F("Selected FLRC bit rate is invalid!"));
             while (true);
         }
-        if (radio.setDataShaping(RADIOLIB_SX128X_FLRC_BT_1_0) == RADIOLIB_ERR_INVALID_DATA_SHAPING) {
-            Serial.println(F("Selected FLRC data shaping is invalid!"));
-            while (true);
-        }
+        // if (radio.setDataShaping(RADIOLIB_SX128X_FLRC_BT_1_0) == RADIOLIB_ERR_INVALID_DATA_SHAPING) {
+        //     Serial.println(F("Selected FLRC data shaping is invalid!"));
+        //     while (true);
+        // }
         
         // if (radio.setFrequencyDeviation(800.0) == RADIOLIB_ERR_INVALID_FREQUENCY_DEVIATION) {
         //     Serial.println(F("Selected FLRC frequency deviation is invalid!"));
@@ -477,8 +473,8 @@ void setup()
         Serial.print(F("failed, code "));
         Serial.println(state);
     }
-
-    drawMain();
+    
+    Serial.println(F("Serial bridge receiver ready. Listening for TFLRC packets..."));
 
 }
 
@@ -489,101 +485,47 @@ void loop()
 {
     // check if the flag is set
     if (receivedFlag) {
-
         // reset flag
         receivedFlag = false;
 
-        // you can read received data as an Arduino String
-        int state = radio.readData(payload);
-
-        // you can also read received data as byte array
-        /*
-          byte byteArr[8];
-          int state = radio.readData(byteArr, 8);
-        */
-
-        // flashLed();
+        // Read received data as byte array
+        uint8_t receivedData[256];
+        int state = radio.readData(receivedData, 256);
 
         if (state == RADIOLIB_ERR_NONE) {
-
-            rssi = String(radio.getRSSI()) + "dBm";
-            snr = String(radio.getSNR()) + "dB";
-
-            // Update throughput calculations
-            packetCount++;
-            totalBytesReceived += payload.length();
+            // Get the actual packet length
+            size_t packetLength = radio.getPacketLength();
             
-            uint32_t currentTime = millis();
-            uint32_t timeSinceLastPacket = 0;
-            float instantaneousRate = 0.0;
-            
-            // Calculate instantaneous data rate using IIR filter
-            if (lastPacketTime != 0) {
-                timeSinceLastPacket = currentTime - lastPacketTime;
-                if (timeSinceLastPacket > 0) {
-                    // Calculate instantaneous rate in kB/s (bytes per ms = kB/s)
-                    instantaneousRate = (float)payload.length() / (float)timeSinceLastPacket;
-                    
-                    // Apply IIR filter: Datarate = 0.9 * Datarate + 0.1 * instantaneous_rate
-                    throughputKBps = 0.9 * throughputKBps + 0.1 * instantaneousRate;
+            // Check if packet is long enough to contain identifier
+            if (packetLength >= IDENTIFIER_SIZE) {
+                // Check if the identifier matches
+                bool identifierMatch = true;
+                for (int i = 0; i < IDENTIFIER_SIZE; i++) {
+                    if (receivedData[i] != PACKET_IDENTIFIER[i]) {
+                        identifierMatch = false;
+                        break;
+                    }
                 }
-            }
-            
-            lastPacketTime = currentTime;
-
-            // drawMain();
-
-            // Only report every 500 packets to avoid logging affecting throughput
-            if (packetCount % 500 == 0) {
-                drawMain();
-                // packet was successfully received
-                Serial.println(F("Radio Received packet!"));
-
-                // print data of the packet
-                Serial.print(F("Radio Data:\t\t"));
-                Serial.println(payload);
-
-                // print RSSI (Received Signal Strength Indicator)
-                Serial.print(F("Radio RSSI:\t\t"));
-                Serial.println(rssi);
-
-                // print SNR (Signal-to-Noise Ratio)
-                Serial.print(F("Radio SNR:\t\t"));
-                Serial.println(snr);
                 
-                // print throughput information
-                Serial.print(("Packets received:\t"));
-                Serial.println(packetCount);
-                Serial.print(("Total bytes:\t\t"));
-                Serial.println(totalBytesReceived);
-                if (packetCount > 1 && timeSinceLastPacket > 0) {
-                    Serial.print(F("Time since last:\t"));
-                    Serial.print(timeSinceLastPacket);
-                    Serial.println((" ms"));
-                    Serial.print(F("Instantaneous rate:\t"));
-                    Serial.print(instantaneousRate, 3);
-                    Serial.println((" kB/s"));
+                if (identifierMatch) {
+                    // Valid packet - output data to serial (skip identifier bytes)
+                    size_t dataLength = packetLength - IDENTIFIER_SIZE;
+                    for (size_t i = 0; i < dataLength; i++) {
+                        Serial.write(receivedData[IDENTIFIER_SIZE + i]);
+                    }
+                    packetCount++;
                 }
-                Serial.print(F("Filtered throughput:\t"));
-                Serial.print(throughputKBps, 3);
-                Serial.println((" kB/s"));
-                Serial.print(F("--- Packet #"));
-                Serial.print(packetCount);
-                Serial.println(F(" Report ---"));
+                // If identifier doesn't match, silently ignore the packet
             }
-
+            // If packet is too short, silently ignore it
+            
         } else if (state == RADIOLIB_ERR_CRC_MISMATCH) {
-            // packet was received, but is malformed
-            Serial.println(F("CRC error!"));
-        } else {
-            // some other error occurred
-            Serial.print(F("failed, code "));
-            Serial.println(state);
+            // packet was received, but is malformed - silently ignore
         }
+        // For any other errors, silently ignore
 
         // put module back to listen mode
         radio.startReceive();
-
     }
 }
 
@@ -593,34 +535,15 @@ void drawMain()
         u8g2->clearBuffer();
         u8g2->drawRFrame(0, 0, 128, 64, 5);
         u8g2->setFont(u8g2_font_pxplusibmvga8_mr);
-        u8g2->setCursor(2, 12);
-        u8g2->print("RX:");
-        u8g2->setCursor(2, 24);
-        u8g2->print("PKT:");
-        u8g2->setCursor(2, 36);
-        u8g2->print("kB/s:");
-        u8g2->setCursor(2, 48);
-        u8g2->print("RSSI:");
-        u8g2->setCursor(2, 60);
-        u8g2->print("SNR:");
+        u8g2->setCursor(2, 20);
+        u8g2->print("Serial Bridge RX");
+        u8g2->setCursor(2, 35);
+        u8g2->print("Packets:");
 
         u8g2->setFont(u8g2_font_crox1h_tr);
-        u8g2->setCursor( U8G2_HOR_ALIGN_RIGHT(payload.c_str()) - 2, 12 );
-        u8g2->print(payload);
-        
         String pktStr = String(packetCount);
-        u8g2->setCursor( U8G2_HOR_ALIGN_RIGHT(pktStr.c_str()) - 2, 24 );
+        u8g2->setCursor( U8G2_HOR_ALIGN_RIGHT(pktStr.c_str()) - 2, 35 );
         u8g2->print(pktStr);
-        
-        String throughputStr = String(throughputKBps, 2);
-        u8g2->setCursor( U8G2_HOR_ALIGN_RIGHT(throughputStr.c_str()) - 2, 36 );
-        u8g2->print(throughputStr);
-        
-        u8g2->setCursor( U8G2_HOR_ALIGN_RIGHT(rssi.c_str()) - 2, 48 );
-        u8g2->print(rssi);
-        
-        u8g2->setCursor( U8G2_HOR_ALIGN_RIGHT(snr.c_str()) - 2, 60 );
-        u8g2->print(snr);
         
         u8g2->sendBuffer();
     }
