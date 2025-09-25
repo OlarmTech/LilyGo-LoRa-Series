@@ -1,11 +1,17 @@
-# Requirements for LoRa Serial Bridge Image Test Scripts
+# Requirements for LoRa Serial Bridge Image and Video Test Scripts
 
 # Computer vision and image processing
 opencv-python>=4.8.0
 Pillow>=10.0.0
+numpy>=1.24.0
 
 # Serial communication
 pyserial>=3.5
 
 # GUI (usually comes with Python on macOS)
 # tkinter is included with Python standard library
+
+# Additional requirements for video streaming:
+# - FFmpeg with HEVC support (install via: brew install ffmpeg)
+# - On macOS: VideoToolbox hardware acceleration is automatically available
+# - On other platforms: ensure libx265 is compiled in FFmpeg
